@@ -1,0 +1,15 @@
+.env
+__pycache__/
+.pytest_cache/
+.coverage
+data/raw/*
+data/staging/
+data/clean/
+data/star/
+data/rejected/
+data/quality/
+data/cleaned_data/
+data/cache/
+data/run*/
+!data/raw/.gitkeep
+logs/

@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>شرح الـ Pipeline (Extract + Validate + Transform + Quality)</title>
+<style>
+:root { --bg:#ffffff; --fg:#1d2433; --muted:#5b6475; --border:#d9dee8; --code:#f3f5f9; --accent:#2f6db5; --quote:#eef4fc; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#14181f; --fg:#e6e9ef; --muted:#9aa3b2; --border:#2f3744; --code:#1d232d; --accent:#6aa5e8; --quote:#18222f; }
+}
+html { background: var(--bg); }
+body { max-width: 980px; margin: 0 auto; padding: 24px 20px 80px; color: var(--fg); background: var(--bg);
+  font-family: "Segoe UI", Tahoma, "Noto Naskh Arabic", Arial, sans-serif; line-height: 1.85; font-size: 16px; }
+h1 { font-size: 1.7rem; border-bottom: 3px solid var(--accent); padding-bottom: 8px; }
+h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 6px; color: var(--accent); }
+h3 { font-size: 1.12rem; margin-top: 1.6em; }
+blockquote { margin: 1em 0; padding: 4px 16px; background: var(--quote); border-inline-start: 4px solid var(--accent); border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; margin: 1em 0; }
+th, td { border: 1px solid var(--border); padding: 7px 10px; text-align: start; vertical-align: top; }
+th { background: var(--code); }
+code { background: var(--code); padding: 1px 6px; border-radius: 4px; direction: ltr; unicode-bidi: embed;
+  font-family: Consolas, "Courier New", monospace; font-size: .92em; }
+pre { background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto; direction: ltr; text-align: left; }
+pre code { background: none; padding: 0; }
+hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+</style>
+</head>
+<body>
+<h1>شرح كامل لكل حاجة في الـ Pipeline (Extract + Validate + Transform + Quality)</h1>
+<p>الملف ده بيشرح <strong>كل ملف وكل function وكل قرار</strong> اتعمل في الـ zip، وليه اتعمل كده. اتكتب عشان مصطفى يقدر يشرحه للفريق، وكل عضو يفهم شغله وعلاقته بالباقي.</p>
+<blockquote>
+<p><strong>مهم:</strong> الأرقام في الملف ده اتطلعت من تشغيل فعلي على ملفات Olist الحقيقية (9 ملفات). الـ Airflow DAG <strong>مش</strong> جوه الـ zip (ده شغلك إنت)، ومفيش حاجة منه اتجربت.</p>
+</blockquote>
+<hr />
+<h2>0) الصورة الكبيرة</h2>
+<pre><code>data/raw (9 ملفات CSV)
+   │  Extract   (سارة)      src/extract/
+   ▼
+data/staging/*.parquet  + manifest.json
+   │  Validate  (مريم)      src/transform/validate.py
+   ▼  (يقرر: يكمل ولا يقف)
+   │  Transform (مريم)      src/transform/clean.py + build.py
+   ▼
+data/clean/*.parquet        (الجداول النضيفة، 9 جداول + payments_by_order)
+data/star/*.parquet         (الـ 5 جداول بتاعة الـ Star Schema)
+data/rejected/*.csv         (الصفوف المرفوضة وسبب الرفض)
+   │  Load      (جنة)       ← مش موجود في الـ zip، ده شغلها
+   ▼
+PostgreSQL  (Star Schema)
+   │  Quality   (مريم)      src/quality/
+   ▼
+data/quality/quality_report.json + .csv
+</code></pre>
+<p><strong>القاعدة الأساسية:</strong> كل مرحلة بتكتب ناتجها في فولدر، والمرحلة اللي بعدها بتقراه من هناك. الـ DAG بيمرر <strong>المسارات</strong> بس، مش الـ DataFrames (الداتا الكبيرة مينفعش تتمرر بين الـ tasks في Airflow).</p>
+<h3>إزاي تشغله (من غير Airflow)</h3>
+<pre><code class="language-bash">pip install -r requirements.txt
+
+# المشروع كله على الداتا الكاملة (حوالي 9 ثواني على الجهاز اللي جربت عليه)
+python -m src.run_local --raw data/raw --workdir data/run_full
+
+# على الـ Sample الصغير (أقل من ثانية)
+python -m src.run_local --raw data/sample --workdir data/run_sample
+
+# ومعاهم ملفات CSV نضيفة بـ utf-8-sig زي ما الـ Roadmap طلبت
+python -m src.run_local --raw data/raw --workdir data/run_full --export-csv
+
+# الاختبارات والـ style والـ coverage
+python -m pytest -q --cov=src tests
+python -m flake8 --max-line-length=100 src tests
+</code></pre>
+<hr />
+<h2>1) شجرة الملفات (كل ملف بيعمل إيه)</h2>
+<table>
+<thead>
+<tr>
+<th>الملف</th>
+<th>وظيفته</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>requirements.txt</code></td>
+<td>المكتبات: pandas وpyarrow وrequests وpytest وflake8</td>
+</tr>
+<tr>
+<td><code>.env.example</code></td>
+<td>أسماء متغيرات البيئة (المسارات). نسخها لـ <code>.env</code> ومتحطش أسرار في الكود</td>
+</tr>
+<tr>
+<td><code>.gitignore</code></td>
+<td>يمنع رفع الداتا الكبيرة والـ <code>.env</code> على GitHub</td>
+</tr>
+<tr>
+<td><code>README.md</code></td>
+<td>تشغيل سريع</td>
+</tr>
+<tr>
+<td><code>src/run_local.py</code></td>
+<td>يشغل الـ 4 مراحل ورا بعض من غير Airflow (للتجربة)</td>
+</tr>
+<tr>
+<td><strong><code>src/extract/</code></strong></td>
+<td><strong>سارة</strong></td>
+</tr>
+<tr>
+<td><code>extract/config.py</code></td>
+<td>الـ Registry: اسم كل ملف وأعمدته المتوقعة وأعمدته الرقمية + المسارات</td>
+</tr>
+<tr>
+<td><code>extract/csv_extractor.py</code></td>
+<td>قراية الـ CSV بأمان وحفظها في staging</td>
+</tr>
+<tr>
+<td><code>extract/api_extractor.py</code></td>
+<td>الـ REST API بـ retry وcache وfallback</td>
+</tr>
+<tr>
+<td><code>extract/sample.py</code></td>
+<td>عمل Sample صغير ومترابط</td>
+</tr>
+<tr>
+<td><code>extract/errors.py</code></td>
+<td><code>ExtractError</code></td>
+</tr>
+<tr>
+<td><code>extract/__init__.py</code></td>
+<td><code>run_extract()</code>: نقطة الدخول للـ DAG</td>
+</tr>
+<tr>
+<td><code>extract/__main__.py</code></td>
+<td>تشغيل من التيرمنال: <code>python -m src.extract</code></td>
+</tr>
+<tr>
+<td><strong><code>src/transform/</code></strong></td>
+<td><strong>مريم</strong></td>
+</tr>
+<tr>
+<td><code>transform/config.py</code></td>
+<td>المسارات والثوابت (حدود البرازيل، الترجمات الناقصة، إلخ)</td>
+</tr>
+<tr>
+<td><code>transform/helpers.py</code></td>
+<td>دوال تنضيف صغيرة بتتكرر (المدن، الـ zip، التواريخ، الرفض)</td>
+</tr>
+<tr>
+<td><code>transform/validate.py</code></td>
+<td>فحص الداتا الخام (<code>validate_raw</code>)</td>
+</tr>
+<tr>
+<td><code>transform/clean.py</code></td>
+<td>9 دوال تنضيف، واحدة لكل Milestone</td>
+</tr>
+<tr>
+<td><code>transform/build.py</code></td>
+<td>بناء الـ 5 جداول</td>
+</tr>
+<tr>
+<td><code>transform/pipeline.py</code></td>
+<td><code>run_validate()</code> و<code>run_transform()</code>: نقط الدخول للـ DAG</td>
+</tr>
+<tr>
+<td><strong><code>src/quality/</code></strong></td>
+<td><strong>مريم</strong></td>
+</tr>
+<tr>
+<td><code>quality/checks.py</code></td>
+<td>الفحوصات نفسها وحفظ التقرير</td>
+</tr>
+<tr>
+<td><code>quality/__init__.py</code></td>
+<td><code>run_quality()</code>: نقطة الدخول للـ DAG</td>
+</tr>
+<tr>
+<td><code>tests/</code></td>
+<td>27 اختبار (بداية لحبيبة)</td>
+</tr>
+<tr>
+<td><code>data/sample/</code></td>
+<td>Sample من 1000 أوردر (من التسليمات المطلوبة)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2) مرحلة Extract (سارة)</h2>
+<p><strong>الشغل الوحيد:</strong> تقرا الملفات بأمان وتحفظها. <strong>مفيش تنضيف هنا خالص.</strong></p>
+<h3>2.1 <code>config.py</code>: الـ Registry</h3>
+<p>لكل ملف من الـ 9 مكتوب: اسمه، وأعمدته المتوقعة، وأعمدته الرقمية.</p>
+<ul>
+<li><strong>ليه؟</strong> مكان واحد لو الداتا اتغيرت. وبيحل Risk رقم 3 (تغيّر الـ Schema) لأن الكود بيقارن اللي جاي باللي متوقع.</li>
+<li><strong>ليه الباقي كله نص؟</strong> الـ IDs والـ zip codes لازم تفضل نص عشان الصفر في الأول ميضيعش (<code>"01037"</code> مش <code>1037</code>). والتواريخ بتفضل نص لأن تحويلها شغل مريم.</li>
+<li>أسماء الأعمدة اللي فيها الـ typo (<code>product_name_lenght</code>) سايبها زي ما هي في الـ Registry لأنها اللي في الملف الخام. مريم هي اللي بتصلحها.</li>
+<li>المسارات بتيجي من متغيرات بيئة (<code>RAW_DIR</code> و<code>STAGING_DIR</code>...) عشان Docker وAirflow يغيروها من غير ما نلمس الكود. ده متطلب الأمان في الوثيقة (مفيش حاجة مكتوبة بإيد).</li>
+</ul>
+<h3>2.2 <code>csv_extractor.py</code></h3>
+<p><strong><code>extract_csv(name, raw_dir)</code></strong>: بتقرا ملف واحد وترجع DataFrame. الخطوات:</p>
+<ol>
+<li>تتأكد إن الاسم موجود في الـ Registry.</li>
+<li>تتأكد إن الملف موجود وحجمه مش صفر.</li>
+<li>تقرا الـ header بس (<code>nrows=0</code>) وتقارن الأعمدة بالمتوقع. لو فيه عمود ناقص ترمي <code>ExtractError</code>.</li>
+<li>تقرا الملف كله بالأنواع المحددة.</li>
+<li>لو الـ encoding غلط تجرب <code>utf-8</code> ثم <code>utf-8-sig</code> ثم <code>latin-1</code>.</li>
+<li>لو الملف فيه header من غير صفوف ترمي خطأ.</li>
+</ol>
+<p><strong>ليه "Fail fast"؟</strong> لما الـ task تفشل بسرعة وبرسالة واضحة، Airflow يعيد المحاولة ويسجل السبب. أحسن بكتير من إن الداتا الغلط تعدي وتبوّظ المراحل اللي بعدها.</p>
+<p><strong><code>extract_all_csv()</code></strong>: بتعمل ده للـ 9 ملفات، وتحفظ كل واحد <code>data/staging/&lt;name&gt;.parquet</code>، وتكتب <code>manifest.json</code> فيه المسار وعدد الصفوف.</p>
+<p><strong>ليه Parquet مش CSV؟</strong>
+- بيحفظ <strong>نوع كل عمود</strong> (CSV بيضيع الأنواع، والـ zip ممكن يرجع رقم).
+- أسرع وأصغر (الـ staging كله حوالي 54MB).
+- محتاج <code>pyarrow</code> (موجودة في <code>requirements.txt</code>).</p>
+<h3>2.3 <code>api_extractor.py</code></h3>
+<p><strong><code>fetch_json(url, ...)</code></strong> دالة عامة بتعمل:</p>
+<ol>
+<li>تجرب حتى 3 مرات، وتستنى 2 ثم 4 ثم 8 ثواني (Exponential backoff).</li>
+<li>تعيد المحاولة لو الخطأ Timeout أو 429 أو 500/502/503/504 (أخطاء مؤقتة)، لكن مش لو 404 مثلاً.</li>
+<li>لو نجحت تحفظ نسخة في <code>data/cache/</code>.</li>
+<li>لو فشلت كلها تستخدم الـ Cache، وبعده الملف الاحتياطي <code>data/fallback/</code>.</li>
+<li>لو مفيش حاجة ترمي <code>ExtractError</code>.</li>
+</ol>
+<p>ده هو بالظبط مخفف Risk رقم 1 في الوثيقة (Cache + Retry with backoff + Fallback dataset).</p>
+<p><strong><code>extract_fx_rate()</code></strong>: مثال لـ API سعر صرف (BRL مقابل USD).</p>
+<blockquote>
+<p><strong>تحذير:</strong> الـ API ده <strong>ماتجربش</strong> (البيئة اللي اشتغلت فيها مفيهاش إنترنت). الرابط الافتراضي مش متأكد منه. سارة لازم تجربه وتعدل <code>FX_API_URL</code> وسطور قراية الرد لو اختارتوا API تاني. واختيار الـ API لسه قرار فريق مفتوح.</p>
+</blockquote>
+<h3>2.4 <code>sample.py</code></h3>
+<p><strong><code>make_sample(raw_dir, out_dir, n_orders=1000, seed=42)</code></strong>:</p>
+<ol>
+<li>بتاخد 1000 أوردر عشوائي (الـ seed ثابت فالنتيجة نفسها كل مرة).</li>
+<li>بتجيب <strong>بس الصفوف المرتبطة بيهم</strong>: الأصناف، العملاء، المنتجات، البائعين، المدفوعات، التقييمات، والـ geolocation لـ zips دي بس.</li>
+</ol>
+<p><strong>ليه مش <code>head(1000)</code> من كل ملف؟</strong> لأنه هيقطع العلاقات (أصناف من غير أوردراتها). اتأكدت إن كل العلاقات في الـ Sample سليمة. الناتج: 1000 أوردر و1121 صنف و999 عميل.</p>
+<h3>2.5 <code>run_extract()</code></h3>
+<p>نقطة الدخول للـ DAG. بترجع الـ manifest. وفيها <code>with_api=True</code> لو الفريق قرر يستخدم الـ API.</p>
+<hr />
+<h2>3) مرحلة Validate (مريم): فحص الداتا الخام</h2>
+<p><strong>الهدف:</strong> تقرر قبل أي تنضيف: الداتا دي سليمة بما يكفي نكمل عليها؟ (متطلب FR-03).</p>
+<p><strong><code>validate_raw(df, name)</code></strong> بتعمل 5 أنواع فحص، وكل فحص نتيجته من 3:</p>
+<table>
+<thead>
+<tr>
+<th>النتيجة</th>
+<th>معناها</th>
+<th>إيه اللي بيحصل</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pass</code></td>
+<td>مفيش مشكلة</td>
+<td>يكمل</td>
+</tr>
+<tr>
+<td><code>warn</code></td>
+<td>قيم قليلة غلط (أقل من 2%)</td>
+<td>يكمل، وصفحة التنضيف هتعالجها</td>
+</tr>
+<tr>
+<td><code>fail</code></td>
+<td>الشكل نفسه غلط أو الغلط كتير (أكتر من 2%)</td>
+<td>الـ task تفشل</td>
+</tr>
+</tbody>
+</table>
+<p><strong>الفحوصات:</strong>
+1. <strong>الأعمدة:</strong> كل الأعمدة المتوقعة موجودة؟ (fail لو ناقص).
+2. <strong>الأنواع:</strong> الأعمدة الرقمية فعلاً رقمية؟ (fail).
+3. <strong>الـ Keys:</strong> مفيش null في أعمدة المفاتيح؟ (fail).
+4. <strong>المدى:</strong> مثلاً <code>price &gt;= 0</code>، و<code>review_score</code> بين 1 و5، وإحداثيات جوه البرازيل.
+5. <strong>التواريخ:</strong> القيم الموجودة بتتحول لتاريخ؟</p>
+<p>وبيسجل كمان <strong>عدد الصفوف المكررة</strong> كمعلومة بس (بتتشال في التنضيف).</p>
+<p><strong>ليه 2%؟</strong> عشان يطابق الـ KPI في الوثيقة (نسبة جودة الداتا 98% أو أكتر).</p>
+<p><strong><code>run_validate()</code></strong> بتعمل ده للـ 9 جداول، وتحفظ <code>validation_report.json</code>، وبعدين لو أي جدول فشل ترمي <code>ValidationError</code> فيها أسماء كل الجداول الفاشلة (مش بتقف عند أول واحد).</p>
+<p><strong>اللي طلع في التشغيل الحقيقي:</strong> مفيش جدول فشل. 3 تحذيرات بس: إحداثيات برا البرازيل في الـ geolocation (31 للـ lat و37 للـ lng)، و4 منتجات وزنها صفر.</p>
+<hr />
+<h2>4) مرحلة Transform: التنضيف (<code>clean.py</code> و<code>helpers.py</code>)</h2>
+<p><strong>قواعد كل دالة تنضيف:</strong>
+- بتاخد الجدول الخام وترجع <strong>جدول جديد</strong> (الأصلي مبيتعدلش).
+- الصفوف اللي بتتشال لسبب غلط بتتسجل في <code>rejects</code> مع السبب.
+- مبتقراش ولا بتكتب ملفات (ده شغل الـ pipeline).</p>
+<h3>4.1 الدوال المساعدة (<code>helpers.py</code>)</h3>
+<p><strong><code>normalize_city_value</code></strong>: بتخلي اسم المدينة قابل للمقارنة:</p>
+<ol>
+<li>تشيل التشكيل (<code>são paulo</code> ← <code>sao paulo</code>).</li>
+<li>تحول علامات الاقتباس الغريبة (<code>´</code>) لـ <code>'</code>.</li>
+<li>حروف صغيرة.</li>
+<li>تاخد الجزء اللي قبل <code>/</code> أو <code>\</code> أو <code>,</code> أو <code>-</code> أو <code>(</code>.</li>
+<li>تشيل <code>-uf</code> من الآخر (<code>andira-pr</code> ← <code>andira</code>).</li>
+<li>تشيل المسافات الزيادة.</li>
+<li>لو مفيش حروف (مثل <code>04482255</code>) ترجع <code>unknown</code>.</li>
+<li>تطبق تصحيحات يدوية (<code>sbc</code> ← <code>sao bernardo do campo</code>، و<code>sp</code> ← <code>sao paulo</code>).</li>
+</ol>
+<p><strong>نقطة مهمة:</strong> الشرطة والـ apostrophe <strong>جوه</strong> الاسم بتفضل (<code>mogi-guacu</code>، و<code>dias d'avila</code>) لأنها أسماء حقيقية. فيه 451 عميل مدينتهم فيها شرطة وهي سليمة.</p>
+<p><strong><code>map_unique</code></strong>: بتطبق الدالة مرة واحدة على كل قيمة مختلفة بدل كل صف. ده اللي بيخلي تنضيف مليون صف جيوغرافي بياخد أجزاء من الثانية.</p>
+<p><strong><code>fix_zip</code></strong>: تسيب الأرقام بس وتكمل لـ 5 خانات بأصفار (<code>1037</code> ← <code>01037</code>). في داتاك كلها أصلاً 5 خانات، بس الدالة بتحمي لو جت داتا تانية.</p>
+<p><strong><code>to_datetime</code></strong>: بتحول لتاريخ، وأي قيمة مش مفهومة تبقى <code>NaT</code> مع تحذير بعددها. <strong>مبنخترعش تواريخ أبداً.</strong></p>
+<p><strong><code>record_rejects</code></strong>: بتسجل الصفوف المرفوضة مع <code>reject_reason</code> (Risk رقم 2: log rejected records).</p>
+<h3>4.2 الدوال التسعة (حسب الـ Roadmap)</h3>
+<p><strong>1. <code>clean_customers</code></strong> (99,441 صف)
+- تشيل المسافات من الـ IDs.
+- المدينة: <code>normalize_city</code>. الولاية: حروف كبيرة. الـ zip: 5 خانات.
+- تشيل التكرار على <code>customer_id</code> (طلع 0).</p>
+<p><strong>2. <code>clean_sellers</code></strong> (3,095 صف)
+- نفس الفكرة. المدن في الـ sellers هي الأوسخ: 36 مدينة اتغيرت، منها <code>lages - sc</code> ← <code>lages</code>، و<code>sao paulo / sao paulo</code> ← <code>sao paulo</code>، و<code>04482255</code> ← <code>unknown</code>.</p>
+<p><strong>3. <code>clean_geolocation</code></strong> (1,000,163 صف ← 19,010 صف)
+1. تشيل التكرار الكامل (<strong>261,831 صف</strong>، يعني 26%).
+2. تنضف المدينة والولاية والـ zip.
+3. ترفض الإحداثيات برا البرازيل (<strong>33 صف</strong> بعد شيل التكرار، متسجلين في <code>data/rejected/geolocation_rejected.csv</code>).
+4. تجمّع بالـ zip: <strong>median</strong> للإحداثيات، و<strong>أكتر مدينة وولاية تكراراً</strong>.</p>
+<p><strong>ليه التجميع؟</strong> الـ zip الواحد كان ليه عدة إحداثيات، ولو ربطته بالعملاء مباشرة الصفوف هتتضاعف (row explosion). بعد التجميع: صف واحد لكل zip.</p>
+<p><strong>ليه median مش average؟</strong> عشان نقطة شاذة وحدة متحركش النتيجة. وفي التعادل في المدينة بنختار أبجدياً عشان النتيجة تكون ثابتة كل مرة.</p>
+<p><strong>4. <code>clean_category_translation</code></strong>
+- تشيل المسافات وتشيل التكرار.
+- <strong>تضيف التصنيفين الناقصين:</strong> <code>pc_gamer</code> ← <code>pc_gamer</code>، و<code>portateis_cozinha_e_preparadores_de_alimentos</code> ← <code>portable_kitchen_and_food_preparers</code>.
+- تضيف صف <code>unknown</code> ← <code>unknown</code> (للمنتجات اللي من غير تصنيف).
+- لو ظهر تصنيف ناقص جديد في داتا تانية، بيتحط باسمه نفسه مع تحذير بدل ما يتحول لـ null.</p>
+<p><strong>5. <code>clean_products</code></strong> (32,951 صف)
+- تصلح الـ typo: <code>product_name_lenght</code> ← <code>product_name_length</code>، و<code>product_description_lenght</code> ← <code>product_description_length</code>.
+- <strong>610 منتج من غير تصنيف</strong> ← <code>unknown</code>.
+- الأوزان والأبعاد اللي قيمتها صفر أو أقل بتتعامل كأنها ناقصة (4 منتجات وزنها 0 جرام).
+- <strong>الأطوال وعدد الصور</strong> الناقصة (610) بتتملا بالـ <strong>median</strong> العام.
+- <strong>الوزن والأبعاد</strong> الناقصة بتتملا بـ <strong>median التصنيف</strong>، ولو التصنيف كله ناقص بـ median عام.
+- تضيف <code>product_category_name_english</code> من جدول الترجمة.</p>
+<blockquote>
+<p><strong>قرار ممكن تغيره:</strong> الـ Roadmap سمحت بـ median أو صفر لعدد الصور والأطوال. اخترت median. لو عايزين نكون أكتر أمانة (الـ 610 دول غالباً إعلانات من غير بيانات) ممكن نملاها صفر.</p>
+</blockquote>
+<p><strong>6. <code>clean_orders</code></strong> (99,441 صف)
+- 5 أعمدة تواريخ ← datetime.
+- التواريخ الناقصة تفضل <code>NaT</code> (160 مفيهمش approval، و1,783 مفيهمش carrier، و2,965 مفيهمش تسليم).
+- الـ status حروف صغيرة.
+- <strong>عمود جديد <code>has_timestamp_anomaly</code>:</strong> بيعلّم الأوردر اللي ترتيب تواريخه غلط (الموافقة قبل الشراء، أو الشحن قبل الموافقة، أو التسليم قبل الشحن)، أو status = <code>delivered</code> ومفيش تاريخ تسليم. <strong>طلع 1,390 أوردر.</strong> معظمهم (1,359) تاريخ شحن قبل الموافقة. بنعلّمهم بس، مبنغيرش تواريخهم.</p>
+<p><strong>7. <code>clean_order_items</code></strong> (112,650 صف)
+- <code>shipping_limit_date</code> ← datetime.
+- بترفض: السعر أو الشحن سالب (طلع 0)، وأي صف order_id أو product_id أو seller_id بتاعه مش موجود في الجدول الأساسي (طلع 0).
+- بتسجل بس (من غير ما تشيل): 383 صف شحنه صفر (طبيعي، شحن مجاني)، و4,074 سعر عالي جداً حسب قاعدة IQR (الأسعار موزعة بشكل منحرف، فده طبيعي).</p>
+<p><strong>8. <code>clean_payments</code></strong> (103,886 صف)
+- <code>payment_type</code> حروف صغيرة.
+- الـ 3 صفوف <code>not_defined</code> ← <code>unknown</code> (اتأكدت إنهم كلهم قيمتهم صفر وأوردراتهم canceled).
+- بتسجل المدفوعات اللي قيمتها صفر حسب حالة الأوردر: <code>delivered: 4</code>، و<code>canceled: 3</code>، و<code>shipped: 2</code>.</p>
+<p><strong><code>aggregate_payments</code></strong>: بتجمع المدفوعات لكل أوردر (لأن الأوردر ممكن يتدفع على أكتر من مرة): <code>total_payment_value</code> و<code>payment_count</code> و<code>max_installments</code> و<code>main_payment_type</code>. <strong>بنستخدمها للمطابقة في Quality، مش في الـ Fact.</strong></p>
+<p><strong>9. <code>clean_reviews</code></strong> (99,224 صف)
+- تواريخ ← datetime.
+- التعليقات: تشيل <code>\r\n</code> وتوحد المسافات (3,852 تعليق كان فيه سطور جديدة).
+- التعليق الفاضي ← <code>"No comment"</code>، <strong>ومعاه أعمدة <code>has_comment_title</code> و<code>has_comment_message</code></strong> (عملت الاتنين، الـ Roadmap كانت بتقول واحد منهم).
+- تشيل التكرار على <code>(review_id, order_id)</code> وتفضل الأحدث.</p>
+<p><strong><code>latest_review_per_order</code></strong>: لو احتجتوا تقييم واحد لكل أوردر. <strong>ملحوظة مهمة:</strong> فيه 551 أوردر ليه أكتر من تقييم، و814 <code>review_id</code> مكرر لكن لأوردرات مختلفة (تقييم واحد لأكتر من أوردر). عشان كده مشيلناش التكرار على <code>review_id</code> لوحده.</p>
+<hr />
+<h2>5) بناء الـ 5 جداول (<code>build.py</code>)</h2>
+<p><strong>الـ Grain:</strong> صف واحد لكل <strong>صنف في أوردر</strong> (<code>order_id</code> + <code>order_item_id</code>).</p>
+<p><strong>قاعدة المفاتيح:</strong> مفاتيح Surrogate (<code>customer_key</code> و<code>product_key</code> و<code>seller_key</code> و<code>sales_key</code>) <strong>مش بتتعمل هنا.</strong> PostgreSQL هو اللي بيولدها (serial/identity)، وجنة في الـ Load بتبدل الـ Natural Keys (<code>customer_unique_id</code> و<code>product_id</code> و<code>seller_id</code>) بيها. أما <code>date_key</code> (بصيغة YYYYMMDD) فهو natural key فبيتعمل هنا.</p>
+<h3><code>build_dim_customer</code> (96,096 صف)</h3>
+<ul>
+<li><strong>صف لكل عميل حقيقي</strong> (<code>customer_unique_id</code>) مش لكل <code>customer_id</code>. عندنا 99,441 <code>customer_id</code> لكن 96,096 عميل حقيقي، و2,997 منهم اشتروا أكتر من مرة بـ IDs مختلفة. لو عدّينا <code>customer_id</code> هنضخم عدد العملاء.</li>
+<li>لو العميل ليه أكتر من عنوان، بنختار عنوان <strong>آخر أوردر</strong>.</li>
+<li>الإحداثيات من الـ geolocation بالـ zip (269 عميل zip بتاعهم مش موجود، فإحداثياتهم <code>NULL</code>).</li>
+</ul>
+<h3><code>build_dim_seller</code> (3,095 صف)</h3>
+<p>نفس الفكرة (7 بائعين من غير إحداثيات).</p>
+<h3><code>build_dim_product</code> (32,951 صف)</h3>
+<p>الأعمدة العشرة بترتيب العقد.</p>
+<h3><code>build_dim_date</code> (774 صف)</h3>
+<p>كل يوم من أول شراء (2016-09-04) لآخر شراء (2018-10-17) <strong>من غير ثغرات</strong>. فيها: اليوم والشهر واسم الشهر والربع والسنة واسم اليوم و<code>is_weekend</code>.</p>
+<h3><code>build_fact_sales</code> (112,650 صف)</h3>
+<ul>
+<li>بتربط الأصناف بالأوردرات والعملاء.</li>
+<li><code>date_key</code> من تاريخ الشراء.</li>
+<li><code>total_item_value = price + freight_value</code>.</li>
+<li><code>delivery_days</code> = أيام من الشراء للتسليم، <strong>للأوردرات delivered اللي ليها تاريخ تسليم بس</strong>، والباقي <code>NULL</code> (2,461 صف).</li>
+<li><strong><code>payment_value</code> مش في الـ Fact بقرار مقصود:</strong> الدفع على مستوى الأوردر مش الصنف، فحطه في كل صف هيكرر القيمة ويبوّظ المجاميع.</li>
+</ul>
+<blockquote>
+<p><strong>حاجة المشرف ممكن يسأل عنها:</strong> فيه <strong>775 أوردر</strong> مالهوش أي صنف (أغلبهم canceled أو unavailable)، فمش بيظهروا في الـ Fact لأن الـ Grain هو الصنف. ده سلوك صح مش خطأ.</p>
+</blockquote>
+<hr />
+<h2>6) مرحلة Quality (<code>quality/checks.py</code>)</h2>
+<p>بتشتغل على الـ 5 جداول وبتسجل لكل فحص: عدد السجلات المفحوصة، وعدد الفاشل، ونسبة النجاح. <strong>25 فحص:</strong></p>
+<table>
+<thead>
+<tr>
+<th>الفحص</th>
+<th>الجداول</th>
+<th>الهدف</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>الـ Primary Key مفيش فيه تكرار</td>
+<td>الخمسة</td>
+<td>KPI: 0% duplicates</td>
+</tr>
+<tr>
+<td>مفيش null في أعمدة المفاتيح</td>
+<td>الخمسة</td>
+<td>KPI: 0% nulls في الـ keys</td>
+</tr>
+<tr>
+<td>كل Foreign Key ليه صف مقابل في الـ Dimension</td>
+<td>fact (4 فحوصات)</td>
+<td>US-01</td>
+</tr>
+<tr>
+<td><code>price &gt;= 0</code> و<code>freight_value &gt;= 0</code></td>
+<td>fact</td>
+<td>قيم منطقية</td>
+</tr>
+<tr>
+<td><code>total_item_value = price + freight_value</code></td>
+<td>fact</td>
+<td>سلامة الحساب</td>
+</tr>
+<tr>
+<td><code>delivery_days &gt;= 0</code></td>
+<td>fact</td>
+<td>قيم منطقية</td>
+</tr>
+<tr>
+<td>عدد صفوف الـ Fact = عدد الأصناف النضيفة</td>
+<td>fact</td>
+<td>مفيش صفوف ضاعت</td>
+</tr>
+<tr>
+<td>إجمالي الأوردر = المدفوع</td>
+<td>fact مقابل payments</td>
+<td>مطابقة الإيراد (يقبل 98% أو أكتر)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>النتيجة في التشغيل الحقيقي:</strong> 25 من 25 نجحوا، ونسبة نجاح السجلات <strong>99.986%</strong>. فحص المدفوعات: 99.69% من الأوردرات إجماليها بيطابق المدفوع لحد قرش.</p>
+<p><strong>الـ Report:</strong> بيتحفظ <code>quality_report.json</code> و<code>quality_report.csv</code> (فيهم وقت التشغيل). جنة تقدر تحمل الـ CSV في جدول Quality في الـ Database (FR-10).</p>
+<p><strong><code>raise_if_failed</code></strong>: لو أي فحص critical فشل ترمي <code>QualityError</code> فالـ task تفشل (متطلب US-06).</p>
+<hr />
+<h2>7) الـ Data Contract: شكل الجداول الخارجة من Transform</h2>
+<p>ده الاتفاق بين مريم وجنة. أسماء الأعمدة والأنواع هنا <strong>هي اللي لازم تتطابق</strong> مع <code>star_schema.dbml</code> بعد استبدال الـ Natural Keys بالـ Surrogate Keys.</p>
+<table>
+<thead>
+<tr>
+<th>الجدول</th>
+<th>الأعمدة (الاسم: النوع)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fact_sales</code></td>
+<td>order_id: text · order_item_id: int · customer_unique_id: text · product_id: text · seller_id: text · date_key: int · order_status: text · price: float · freight_value: float · total_item_value: float · delivery_days: int (nullable)</td>
+</tr>
+<tr>
+<td><code>dim_customer</code></td>
+<td>customer_unique_id: text · customer_city: text · customer_state: text · customer_zip_code_prefix: text(5) · lat: float (nullable) · lng: float (nullable)</td>
+</tr>
+<tr>
+<td><code>dim_product</code></td>
+<td>product_id: text · product_category_name: text · product_category_name_english: text · product_name_length: int · product_description_length: int · product_photos_qty: int · product_weight_g: float · product_length_cm: float · product_height_cm: float · product_width_cm: float</td>
+</tr>
+<tr>
+<td><code>dim_seller</code></td>
+<td>seller_id: text · seller_city: text · seller_state: text · seller_zip_code_prefix: text(5) · lat: float (nullable) · lng: float (nullable)</td>
+</tr>
+<tr>
+<td><code>dim_date</code></td>
+<td>date_key: int · full_date: datetime · day: int · month: int · month_name: text · quarter: int · year: int · day_of_week: text · is_weekend: bool</td>
+</tr>
+</tbody>
+</table>
+<p><strong>اللي جنة تعمله في الـ Load:</strong>
+1. تحمل الـ Dimensions الأول (<code>ON CONFLICT DO NOTHING</code> على الـ Natural Key) فيتولد الـ Surrogate Key.
+2. تحمل الـ Fact في جدول مؤقت، وتعمل <code>INSERT ... SELECT</code> بـ join على الـ Dimensions لاستبدال <code>customer_unique_id</code> بـ <code>customer_key</code> وهكذا.
+3. <code>ON CONFLICT (order_id, order_item_id) DO NOTHING</code> عشان لو الـ Pipeline اتشغل مرتين مفيش تكرار (الـ Idempotency).</p>
+<hr />
+<h2>8) الـ Pipeline Glue (<code>pipeline.py</code>)</h2>
+<ul>
+<li><strong><code>load_staging</code></strong>: بتقرا الـ 9 ملفات Parquet.</li>
+<li><strong><code>run_validate</code></strong>: موصوفة فوق.</li>
+<li><strong><code>run_transform</code></strong>: بتنضف <strong>الـ Dimensions الأول وبعدين الـ Transactions</strong> (لأن <code>clean_order_items</code> محتاجة الجداول الأساسية للتحقق من العلاقات)، وتحفظ النضيف في <code>data/clean/</code>، وتبني الـ 5 جداول في <code>data/star/</code>، وتحفظ المرفوضات في <code>data/rejected/</code>. ولو <code>export_csv=True</code> بتكتب CSV بـ <code>utf-8-sig</code> في <code>data/cleaned_data/</code> (زي ما الـ Roadmap طلبت، والـ BOM بيخلي Excel يعرض العربي والبرتغالي صح).</li>
+<li><strong><code>run_quality</code></strong>: بتقرا الـ 5 جداول وتشغل الفحوصات.</li>
+</ul>
+<h3>إزاي تركبها في الـ DAG (مصطفى)</h3>
+<pre><code class="language-python">from src.extract import run_extract
+from src.transform import run_validate, run_transform
+from src.quality import run_quality
+
+# كل task بتنادي function واحدة، والمنطق كله جوه src/
+extract   = PythonOperator(task_id=&quot;extract&quot;,   python_callable=run_extract)
+validate  = PythonOperator(task_id=&quot;validate&quot;,  python_callable=run_validate)
+transform = PythonOperator(task_id=&quot;transform&quot;, python_callable=run_transform)
+# load_dims &gt;&gt; load_fact: شغل جنة
+quality   = PythonOperator(task_id=&quot;quality_check&quot;, python_callable=run_quality)
+</code></pre>
+<blockquote>
+<p><strong>تنبيه:</strong> ده <strong>شكل مبدئي</strong> ماتجربش على Airflow. الـ imports الصح بتعتمد على إصدار Airflow عندك. والـ tasks دي بتشتغل بالمسارات الافتراضية من متغيرات البيئة. الـ Retries والـ Logging والـ <code>on_failure_callback</code> بتتحط في <code>default_args</code> بتاعتك.</p>
+</blockquote>
+<hr />
+<h2>9) الاختبارات (27 اختبار، coverage 88%، flake8 من غير أخطاء)</h2>
+<table>
+<thead>
+<tr>
+<th>الملف</th>
+<th>بيختبر إيه</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>test_extract.py</code></td>
+<td>ملف ناقص ← خطأ، وعمود ناقص ← خطأ، والصفر في الـ zip، والـ API بيستخدم الـ Fallback، والـ API بيفشل لو مفيش Fallback</td>
+</tr>
+<tr>
+<td><code>test_transform.py</code></td>
+<td>تنضيف المدن (9 حالات)، وتجميع الـ geolocation ورفض الإحداثيات، وإصلاح المنتجات، وتواريخ الأوردرات وعلامة الشذوذ، وتجميع المدفوعات، وتنضيف التقييمات، والـ Grain في الـ Fact، وتواريخ الـ Dim_Date من غير ثغرات، والـ Validate بيفشل، والـ Quality بينجح على داتا سليمة وبيكتشف الـ FK اليتيم والـ Key المكرر</td>
+</tr>
+<tr>
+<td><code>test_pipeline_integration.py</code></td>
+<td>تشغيل كل المراحل على الـ Sample، <strong>واختبار الـ Idempotency</strong> (تشغيلين ينتجوا نفس الجداول بالظبط)، وإن الـ Sample محتفظ بالعلاقات</td>
+</tr>
+</tbody>
+</table>
+<p><strong>ده بداية لحبيبة مش بديل:</strong> هي تضيف عليها وتربط كل اختبار بمتطلب في خطة الاختبار.</p>
+<hr />
+<h2>10) أرقام التشغيل الحقيقي (للعرض)</h2>
+<table>
+<thead>
+<tr>
+<th>المرحلة</th>
+<th>الزمن</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Extract</td>
+<td>3.0 ثانية</td>
+</tr>
+<tr>
+<td>Validate</td>
+<td>1.1 ثانية</td>
+</tr>
+<tr>
+<td>Transform</td>
+<td>3.8 ثانية</td>
+</tr>
+<tr>
+<td>Quality</td>
+<td>0.9 ثانية</td>
+</tr>
+<tr>
+<td><strong>المجموع</strong></td>
+<td><strong>حوالي 9 ثواني</strong></td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>المدخل ← المخرج</th>
+<th>الأرقام</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Geolocation</td>
+<td>1,000,163 ← 738,332 بعد شيل التكرار ← 738,299 بعد رفض الإحداثيات ← <strong>19,010 zip</strong></td>
+</tr>
+<tr>
+<td>العملاء</td>
+<td>99,441 <code>customer_id</code> ← <strong>96,096</strong> عميل حقيقي</td>
+</tr>
+<tr>
+<td>Fact</td>
+<td><strong>112,650</strong> صف (كل الأصناف)</td>
+</tr>
+<tr>
+<td>المرفوض</td>
+<td>33 صف (إحداثيات برا البرازيل)</td>
+</tr>
+<tr>
+<td>Quality</td>
+<td><strong>25/25</strong> فحص، <strong>99.986%</strong> من السجلات</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>11) القرارات المفتوحة واللي معملتهوش</h2>
+<ol>
+<li><strong>الـ REST API:</strong> مش متجرب. وأي API نختاره لازم نجرب رابطه ونعدل قراية الرد.</li>
+<li><strong>تحويل العملة (FR-06):</strong> <strong>مش متنفذ.</strong> الوثيقة بتقول "لو الفريق هينفذه". لو اتنفذ، الأدق سعر <strong>تاريخي</strong> لكل تاريخ أوردر (الداتا من 2016 لـ 2018) مش سعر النهارده.</li>
+<li><strong>توحيد التوقيت لـ UTC (FR-06):</strong> <strong>مش متنفذ.</strong> تواريخ Olist مفيهاش timezone (هي توقيت البرازيل المحلي).</li>
+<li><strong>التقييمات (Reviews):</strong> بتتنضف وبتتحفظ في <code>data/clean/</code> لكن <strong>مش في الـ Star Schema</strong> (القرار كان 5 جداول بدون review_score). لو الفريق قرر يضيف <code>review_score</code> للـ Fact، <code>latest_review_per_order</code> جاهزة.</li>
+<li><strong>تعويض القيم الناقصة في المنتجات:</strong> median للـ 610 منتج (ممكن نغيره لصفر).</li>
+<li><strong>الـ Load والـ Airflow DAG:</strong> مش في الـ zip.</li>
+<li><strong>الـ Docker والـ CI/CD:</strong> مش في الـ zip.</li>
+</ol>
+<hr />
+<h2>12) مين يعمل إيه بالـ zip ده</h2>
+<table>
+<thead>
+<tr>
+<th>العضو</th>
+<th>يعمل إيه</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>مصطفى</strong></td>
+<td>يفك الـ zip في الـ Repo ويرفعه على فرع، ويركب الـ DAG</td>
+</tr>
+<tr>
+<td><strong>سارة</strong></td>
+<td>تراجع <code>src/extract/</code>، وتجرب الـ API وتحط الـ Fallback، وتعمل Pull Request</td>
+</tr>
+<tr>
+<td><strong>مريم</strong></td>
+<td>تراجع <code>src/transform/</code> و<code>src/quality/</code>، وتعدل قرارات التنضيف اللي تحب تغيرها (النقطة 5 فوق)</td>
+</tr>
+<tr>
+<td><strong>جنة</strong></td>
+<td>تبني الـ Load على الـ Data Contract (القسم 7)، وتحمل <code>quality_report.csv</code> في جدول</td>
+</tr>
+<tr>
+<td><strong>حبيبة</strong></td>
+<td>تبني على الاختبارات، وتربط كل اختبار بمتطلب، وتكمل الـ README والـ Docker</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>13) مصطلحات سريعة</h2>
+<ul>
+<li><strong>Staging:</strong> منطقة وسيطة بين المراحل (الملفات اللي كل مرحلة بتسيبها للتانية).</li>
+<li><strong>Idempotent:</strong> تشغيل نفس الـ Pipeline مرتين يدي نفس النتيجة من غير تكرار.</li>
+<li><strong>Grain:</strong> الصف الواحد في جدول الـ Fact بيمثل إيه.</li>
+<li><strong>Natural Key:</strong> مفتاح من الداتا نفسها (<code>product_id</code>). <strong>Surrogate Key:</strong> رقم بتولده الـ Database (<code>product_key</code>).</li>
+<li><strong>Fail fast:</strong> الكود يقف بسرعة برسالة واضحة بدل ما يكمل بداتا غلط.</li>
+<li><strong>Row explosion:</strong> الصفوف تتضاعف لما تربط جدولين العلاقة بينهم كتير لكتير.</li>
+<li><strong>Median:</strong> القيمة الوسطى (مش بتتأثر بالقيم الشاذة زي الـ average).</li>
+<li><strong>NaT:</strong> "Not a Time"، يعني تاريخ ناقص.</li>
+<li><strong>Parquet:</strong> صيغة ملفات بتحفظ أنواع الأعمدة وأسرع وأصغر من CSV.</li>
+</ul>
+</body>
+</html>
